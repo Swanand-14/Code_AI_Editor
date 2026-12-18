@@ -1112,31 +1112,83 @@ useEffect(() => {
     } catch (err) { console.error(err); }
   };
 
-  const handleFileRenamed = async (oldPath: string, newPath: string) => {
-    if (manuallyCreatedFilesRef.current.has(newPath)) return;
-    try {
-      const currentTemplate = useFileExplorer.getState().templateData;
-      if (!currentTemplate) return;
-      const findFile = (items: any[]): any => {
-        for (const item of items) {
-          if ('folderName' in item) { const found = findFile(item.items); if (found) return found; }
-          else {
-            const p = item.path ? `${item.path}/${item.filename}.${item.fileExtension}` : `${item.filename}.${item.fileExtension}`;
-            if (p === oldPath) return { file: item, parentPath: item.path || '' };
-          }
+  const handleFileRenamed = async (oldPath: string, newPath: string, newParent: string) => {
+  if (manuallyCreatedFilesRef.current.has(newPath)) return;
+
+  console.log(`✏️ [Collab FileWatcher] File renamed/moved: ${oldPath} → ${newPath}`);
+
+  try {
+    const currentTemplate = useFileExplorer.getState().templateData;
+    if (!currentTemplate) return;
+
+    const oldParent = oldPath.includes('/')
+      ? oldPath.substring(0, oldPath.lastIndexOf('/'))
+      : '';
+
+    const newFileName = newPath.split('/').pop() || '';
+    const [newFilename, ...newExtParts] = newFileName.split('.');
+    const newExtension = newExtParts.join('.');
+
+    const findFile = (items: any[]): any => {
+      for (const item of items) {
+        if ('folderName' in item) {
+          const found = findFile(item.items);
+          if (found) return found;
+        } else {
+          const p = item.path
+            ? `${item.path}/${item.filename}.${item.fileExtension}`
+            : `${item.filename}.${item.fileExtension}`;
+          if (p === oldPath) return { file: item, parentPath: item.path || '' };
         }
-      };
-      const result = findFile(currentTemplate.items);
-      if (result) {
-        const [newFilename, ...newExt] = newPath.split('/').pop()!.split('.');
-        manuallyCreatedFilesRef.current.add(newPath);
-        setTimeout(() => manuallyCreatedFilesRef.current.delete(newPath), 3000);
-        await handleRenameFile(result.file, newFilename, newExt.join('.'), result.parentPath, null, saveCollabWorkspace);
-        emitFileAction({ action: "rename", filePath: oldPath, newPath });
-        toast.info(`✏️ Renamed`);
       }
-    } catch (err) { console.error(err); }
-  };
+      return null;
+    };
+
+    const result = findFile(currentTemplate.items);
+    if (!result) {
+      console.warn(`⚠️ [Collab FileWatcher] Could not find ${oldPath} in template`);
+      return;
+    }
+
+    // suppress the create/delete events this operation causes on the next poll
+    manuallyCreatedFilesRef.current.add(newPath);
+    setTimeout(() => manuallyCreatedFilesRef.current.delete(newPath), 3000);
+
+    if (oldParent !== newParent) {
+      // ── MOVE across folders: delete old entry, add new one ──
+      // terminal already moved it in the WebContainer, so pass null as instance
+      const content = await webContainer.instance!.fs.readFile(`/${newPath}`, 'utf-8');
+
+      await handleDeleteFile(result.file, result.parentPath, null, saveCollabWorkspace);
+      await handleAddFile(
+        { filename: newFilename, fileExtension: newExtension, content },
+        newParent,
+        async () => {},
+        null,
+        saveCollabWorkspace
+      );
+
+      toast.info(`📦 Moved ${oldPath} → ${newPath}`);
+    } else {
+      // ── RENAME in the same folder ──
+      await handleRenameFile(
+        result.file,
+        newFilename,
+        newExtension,
+        result.parentPath,
+        null,
+        saveCollabWorkspace
+      );
+
+      toast.info(`✏️ Renamed to ${newFileName}`);
+    }
+
+    // broadcast once, after the DB save, so guests refetch the final tree
+    emitFileAction({ action: "rename", filePath: oldPath, newPath });
+  } catch (err) {
+    console.error(`❌ [Collab FileWatcher] Failed to rename/move file:`, err);
+  }
+};
 
   const handleFolderRenamed = async (oldPath: string, newPath: string) => {
   if (manuallyCreatedFilesRef.current.has(newPath)) return;
@@ -1200,14 +1252,32 @@ useEffect(() => {
   }
 };
 
+const handleFileModified = async (filePath: string) => {
+  if (manuallyCreatedFilesRef.current.has(filePath)) return;
+  if (filePath === 'package.json') return;
+  try {
+    const disk = await webContainer.instance!.fs.readFile(`/${filePath}`, 'utf-8');
+    const res = useFileExplorer.getState().applyExternalFileContent(filePath, disk);
+    if (!res) return;
+    await saveCollabWorkspace(res.templateData);
+    emitEditorChange({
+      fileId: res.fileId,
+      filePath,
+      content: disk,
+      changes: null,
+      timestamp: Date.now(),
+    });
+  } catch (err) { console.error(err); }
+};
+
   fileCreationWatcher.initialize(
     webContainer.instance, handleFileCreated, handleFolderCreated,
     ['node_modules', '.git', '.next', 'dist', 'build', '.vercel'],
-    { onFileDeleted: handleFileDeleted, onFolderDeleted: handleFolderDeleted, onFileRenamed: handleFileRenamed ,onFolderRenamed: handleFolderRenamed}
+    { onFileDeleted: handleFileDeleted, onFolderDeleted: handleFolderDeleted, onFileRenamed: handleFileRenamed ,onFolderRenamed: handleFolderRenamed, onFileModified: handleFileModified }
   );
 
   return () => fileCreationWatcher.stop();
-},[webContainer.instance, webContainer.isReady, templateData, isHost, session.sessionId, 
+},[webContainer.instance, webContainer.isReady, !!templateData, isHost, session.sessionId, 
     handleAddFile, handleAddFolder, handleDeleteFile, handleDeleteFolder, handleRenameFile, 
     saveCollabWorkspace, emitFileAction])
 

@@ -67,6 +67,11 @@ interface FileExplorerState{
     instance: any,
     saveTemplateData: (data: TemplateFolder) => Promise<TemplateFolder | null>
   ) => Promise<void>;
+
+  applyExternalFileContent: (
+  filePath: string,
+  content: string
+) => { templateData: TemplateFolder; fileId: string } | null;
   updateFileContent: (fileId: string, content: string) => void;
   syncOpenFilesIntoTemplateData: () => TemplateFolder | null;
 }
@@ -269,7 +274,9 @@ export const useFileExplorer = create<FileExplorerState>((set,get)=>({
     }
 
     // Update templateData
-    const updatedTemplateData = JSON.parse(JSON.stringify(templateData)) as TemplateFolder;
+    const latest = get().templateData;
+    if (!latest) return;
+    const updatedTemplateData = JSON.parse(JSON.stringify(latest)) as TemplateFolder;
     const pathParts = parentPath.split("/").filter(Boolean);
     let currentFolder = updatedTemplateData;
    
@@ -335,7 +342,9 @@ export const useFileExplorer = create<FileExplorerState>((set,get)=>({
     }
 
     // Now update templateData
-    const updatedTemplateData = JSON.parse(JSON.stringify(templateData)) as TemplateFolder;
+    const latest = get().templateData;
+    if (!latest) return;
+    const updatedTemplateData = JSON.parse(JSON.stringify(latest)) as TemplateFolder;
     const pathParts = parentPath.split("/").filter(Boolean);
     let currentFolder = updatedTemplateData;
 
@@ -378,9 +387,9 @@ export const useFileExplorer = create<FileExplorerState>((set,get)=>({
           }
         }
 
-      const updatedTemplateData = JSON.parse(
-        JSON.stringify(templateData)
-      ) as TemplateFolder;
+          const latest = get().templateData;
+    if (!latest) return;
+    const updatedTemplateData = JSON.parse(JSON.stringify(latest)) as TemplateFolder;
       const pathParts = parentPath.split("/");
       let currentFolder = updatedTemplateData;
 
@@ -402,8 +411,8 @@ export const useFileExplorer = create<FileExplorerState>((set,get)=>({
 
       // Find and close the file if it's open
       // Use the same ID generation logic as in openFile
-      const fileId = generateFileId(file, templateData);
-      const openFile = openFiles.find((f) => f.id === fileId);
+      const fileId = generateFileId(file, latest);
+      const openFile = get().openFiles.find((f) => f.id === fileId);
       
       if (openFile) {
         // Close the file using the closeFile method
@@ -435,7 +444,9 @@ export const useFileExplorer = create<FileExplorerState>((set,get)=>({
         } catch (error) {}
       }
  
-      const updatedTemplateData = JSON.parse(JSON.stringify(templateData)) as TemplateFolder;
+            const latest = get().templateData;
+      if (!latest) return;
+      const updatedTemplateData = JSON.parse(JSON.stringify(latest)) as TemplateFolder;
       const pathParts = parentPath.split("/");
       let currentFolder = updatedTemplateData;
  
@@ -474,7 +485,7 @@ export const useFileExplorer = create<FileExplorerState>((set,get)=>({
       };
  
       const folderInTemplate = findFolderInTemplate(
-        templateData,
+        latest,      
         folder.folderName,
         parentPath
       );
@@ -483,7 +494,7 @@ export const useFileExplorer = create<FileExplorerState>((set,get)=>({
         f.items.forEach((item) => {
           if ("filename" in item) {
             // item.path is correctly set because it comes from templateData
-            const fileId = generateFileId(item, templateData);
+            const fileId = generateFileId(item, latest);
             get().closeFile(fileId);
           } else if ("folderName" in item) {
             const newPath = currentPath
@@ -538,8 +549,8 @@ export const useFileExplorer = create<FileExplorerState>((set,get)=>({
 
     
 
-    const syncedTemplateData = get().syncOpenFilesIntoTemplateData();
-    if (!syncedTemplateData) return;
+    
+    
     if (instance && instance.fs) {
       try {
         await instance.fs.mkdir(newPath, { recursive: true });
@@ -566,6 +577,9 @@ export const useFileExplorer = create<FileExplorerState>((set,get)=>({
         console.warn(` Error renaming folder in WebContainer:`, error);
       }
     }
+
+     const syncedTemplateData = get().syncOpenFilesIntoTemplateData();
+    if (!syncedTemplateData) return;
 
     //  close all open tabs inside old folder BEFORE updating tree
     // must use original templateData (not clone) so generateFileId matches openFiles ids
@@ -704,8 +718,7 @@ export const useFileExplorer = create<FileExplorerState>((set,get)=>({
       : `${newFilename}.${newExtension}`;
 
     // sync openFiles content into templateData before cloning
-    const syncedTemplateData = get().syncOpenFilesIntoTemplateData();
-    if (!syncedTemplateData) return;
+    
 
     // WebContainer rename
     if (instance && instance.fs) {
@@ -722,6 +735,9 @@ export const useFileExplorer = create<FileExplorerState>((set,get)=>({
         console.warn(`⚠️ Error renaming file in WebContainer:`, error);
       }
     }
+
+    const syncedTemplateData = get().syncOpenFilesIntoTemplateData();
+    if (!syncedTemplateData) return;
 
     // walk the synced clone to find the folder
     const pathParts = parentPath.split("/");
@@ -752,12 +768,13 @@ export const useFileExplorer = create<FileExplorerState>((set,get)=>({
       currentFolder.items[fileIndex] = updatedFile;
 
       // update openFiles tab id if file was open
-      const oldFileId = generateFileId(file, templateData);
-      const openFile = openFiles.find((f) => f.id === oldFileId);
+      const latestOpenFiles = get().openFiles;
+      const oldFileId = generateFileId(file, syncedTemplateData);
+      const openFile = latestOpenFiles.find((f) => f.id === oldFileId);
       if (openFile) {
-        const newFileId = generateFileId(updatedFile, templateData);
+        const newFileId = generateFileId(updatedFile, syncedTemplateData);
         get().setOpenFiles(
-          openFiles.map((f) =>
+          latestOpenFiles.map((f) =>
             f.id === oldFileId
               ? { ...f, id: newFileId, filename: newFilename, fileExtension: newExtension }
               : f
@@ -777,7 +794,50 @@ export const useFileExplorer = create<FileExplorerState>((set,get)=>({
     console.error("Error renaming file:", error);
     toast.error("Failed to rename file");
   }
-  }
+  },
+
+  applyExternalFileContent: (filePath, content) => {
+  const { templateData, openFiles, activeFileId } = get();
+  if (!templateData) return null;
+
+  const found: { id?: string; changed?: boolean } = {};
+
+  const walk = (items: any[]): any[] =>
+    items.map((item) => {
+      if ("folderName" in item) return { ...item, items: walk(item.items) };
+
+      const full = item.path
+        ? `${item.path}/${item.filename}.${item.fileExtension}`
+        : `${item.filename}.${item.fileExtension}`;
+      if (full !== filePath) return item;
+
+      found.id = generateFileId(item, templateData);
+      const open = openFiles.find((f) => f.id === found.id);
+      const current = open ? open.content : item.content;
+      if (current === content) return item;      // editor/template already has it, skip
+
+      found.changed = true;
+      return { ...item, content };
+    });
+
+  const items = walk(templateData.items);
+  if (!found.changed || !found.id) return null;
+
+  const next = { ...templateData, items } as TemplateFolder;
+  const id = found.id;
+
+  set({
+    templateData: next,
+    openFiles: openFiles.map((f) =>
+      f.id === id
+        ? { ...f, content, originalContent: content, hasUnsavedChanges: false }
+        : f
+    ),
+    editorContent: activeFileId === id ? content : get().editorContent,
+  });
+
+  return { templateData: next, fileId: id };
+},
 
 
 

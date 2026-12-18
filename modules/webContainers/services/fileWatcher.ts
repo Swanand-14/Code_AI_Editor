@@ -2,29 +2,34 @@
 
 import { WebContainer } from "@webcontainer/api";
 
+type MaybeAsync = void | Promise<void>;
+
 export class FileCreationWatcher {
   private knownFiles: Set<string> = new Set();
   private knownFolders: Set<string> = new Set();
   private pollInterval: NodeJS.Timeout | null = null;
   private fileContents: Map<string, string> = new Map();
   private isRunning = false;
-   private onFileDeletedCallback?: (filePath: string, parentPath: string) => void;
-  private onFolderDeletedCallback?: (folderPath: string, parentPath: string) => void;
-  private onFileRenamedCallback?: (oldPath: string, newPath: string, parentPath: string) => void;
-  private onFolderRenamedCallback?: (oldPath: string, newPath: string, parentPath: string) => void;
+  private isChecking = false;
+   private onFileDeletedCallback?: (filePath: string, parentPath: string) => MaybeAsync;
+  private onFolderDeletedCallback?: (folderPath: string, parentPath: string) => MaybeAsync;
+  private onFileRenamedCallback?: (oldPath: string, newPath: string, parentPath: string) => MaybeAsync;
+  private onFolderRenamedCallback?: (oldPath: string, newPath: string, parentPath: string) => MaybeAsync;
+  private onFileModifiedCallback?: (filePath: string, parentPath: string) => MaybeAsync;
   /**
    * Initialize the watcher
    */
   async initialize(
     instance: WebContainer,
-    onFileCreated: (filePath: string, parentPath: string) => void,
-    onFolderCreated: (folderPath: string, parentPath: string) => void,
+    onFileCreated: (filePath: string, parentPath: string) => MaybeAsync,
+    onFolderCreated: (folderPath: string, parentPath: string) => MaybeAsync,
     excludePaths: string[] = ['node_modules', '.git', '.next', 'dist', 'build'],
      options?: {
-      onFileDeleted?: (filePath: string, parentPath: string) => void;
-      onFolderDeleted?: (folderPath: string, parentPath: string) => void;
-      onFileRenamed?: (oldPath: string, newPath: string, parentPath: string) => void;
-      onFolderRenamed?: (oldPath: string, newPath: string, parentPath: string) => void;
+      onFileDeleted?: (filePath: string, parentPath: string) => MaybeAsync;
+      onFolderDeleted?: (folderPath: string, parentPath: string) => MaybeAsync;
+      onFileRenamed?: (oldPath: string, newPath: string, parentPath: string) => MaybeAsync;
+      onFolderRenamed?: (oldPath: string, newPath: string, parentPath: string) => MaybeAsync;
+      onFileModified?: (filePath: string, parentPath: string) => MaybeAsync;
     }
   ) {
     console.log("🔍 [FileWatcher] Initializing file creation watcher...");
@@ -32,6 +37,7 @@ export class FileCreationWatcher {
     this.onFolderDeletedCallback = options?.onFolderDeleted;
     this.onFileRenamedCallback = options?.onFileRenamed;
     this.onFolderRenamedCallback = options?.onFolderRenamed;
+    this.onFileModifiedCallback = options?.onFileModified;
     
     // Initial scan to populate known files/folders
     await this.scanFilesystem(instance, '', excludePaths);
@@ -40,6 +46,30 @@ export class FileCreationWatcher {
     // Start polling
     this.startPolling(instance, onFileCreated, onFolderCreated, excludePaths);
   }
+
+
+   private parentOf(p: string) {
+    return p.includes('/') ? p.substring(0, p.lastIndexOf('/')) : '';
+  }
+
+   private async runSequentially(
+    paths: string[],
+    fn?: (path: string, parent: string) => MaybeAsync
+  ) {
+    if (!fn) return;
+    for (const p of paths) {
+      try {
+        await fn(p, this.parentOf(p));   // each finishes before the next starts
+      } catch (err) {
+        console.error(`❌ [FileWatcher] callback failed for ${p}:`, err);
+      }
+    }
+  }
+
+  private isExcluded(path: string, excludePaths: string[]) {
+  const segments = path.split('/');
+  return excludePaths.some(e => segments.includes(e));
+}
   
   /**
    * Recursively scan the filesystem
@@ -58,7 +88,7 @@ export class FileCreationWatcher {
         const fullPath = currentPath ? `${currentPath}/${entry.name}` : entry.name;
         
         // Skip excluded paths
-        if (excludePaths.some(exclude => fullPath.includes(exclude))) {
+        if (this.isExcluded(fullPath, excludePaths)) {
           continue;
         }
         
@@ -88,8 +118,8 @@ export class FileCreationWatcher {
    */
   private startPolling(
     instance: WebContainer,
-    onFileCreated: (filePath: string, parentPath: string) => void,
-    onFolderCreated: (folderPath: string, parentPath: string) => void,
+    onFileCreated: (filePath: string, parentPath: string) => MaybeAsync,
+    onFolderCreated: (folderPath: string, parentPath: string) => MaybeAsync,
     excludePaths: string[]
   ) {
     if (this.isRunning) {
@@ -109,26 +139,38 @@ export class FileCreationWatcher {
   /**
    * Check for new files/folders
    */
-private async checkForChanges(
-    instance: WebContainer,
-    currentPath: string,
-    onFileCreated: (filePath: string, parentPath: string) => void,
-    onFolderCreated: (folderPath: string, parentPath: string) => void,
-    excludePaths: string[]
-  ): Promise<void> {
-    try {
-      const currentFiles = new Set<string>();
-      const currentFolders = new Set<string>();
-      const newFileContents = new Map<string, string>();
-      
-      // Scan current state
+  private async checkForChanges(
+  instance: WebContainer,
+  currentPath: string,
+  onFileCreated: (filePath: string, parentPath: string) => MaybeAsync,
+  onFolderCreated: (folderPath: string, parentPath: string) => MaybeAsync,
+  excludePaths: string[]
+): Promise<void> {
+  if (this.isChecking) return;
+  this.isChecking = true;
+
+  try {
+    const currentFiles = new Set<string>();
+    const currentFolders = new Set<string>();
+    const newFileContents = new Map<string, string>();
+
     await this.scanCurrentState(instance, currentPath, excludePaths, currentFiles, currentFolders, newFileContents);
+
     const deletedFiles = Array.from(this.knownFiles).filter(f => !currentFiles.has(f));
     const addedFiles = Array.from(currentFiles).filter(f => !this.knownFiles.has(f));
     const deletedFolders = Array.from(this.knownFolders).filter(f => !currentFolders.has(f));
     const addedFolders = Array.from(currentFolders).filter(f => !this.knownFolders.has(f));
-    // Detect renamed folders - first
-     if (this.onFolderRenamedCallback) {
+
+    // NEW: files that exist in both snapshots but whose content changed
+    const modifiedFiles = Array.from(currentFiles).filter(f =>
+      this.knownFiles.has(f) &&
+      this.fileContents.has(f) &&
+      newFileContents.has(f) &&
+      this.fileContents.get(f) !== newFileContents.get(f)
+    );
+
+    // 1. Folder renames (unchanged from your version)
+    if (this.onFolderRenamedCallback) {
       for (const deletedFolder of [...deletedFolders]) {
         const deletedChildren = deletedFiles
           .filter(f => f.startsWith(deletedFolder + '/'))
@@ -139,121 +181,81 @@ private async checkForChanges(
             .filter(f => f.startsWith(newFolder + '/'))
             .map(f => f.replace(newFolder + '/', ''));
 
-          const deletedParent = deletedFolder.includes('/')
-            ? deletedFolder.substring(0, deletedFolder.lastIndexOf('/'))
-            : '';
-          const newParent = newFolder.includes('/')
-            ? newFolder.substring(0, newFolder.lastIndexOf('/'))
-            : '';
-
+          const deletedParent = this.parentOf(deletedFolder);
+          const newParent = this.parentOf(newFolder);
           const sameParent = deletedParent === newParent;
-          const sameChildren = deletedChildren.sort().join(',') === newChildren.sort().join(',');
+          const sameChildren = [...deletedChildren].sort().join(',') === [...newChildren].sort().join(',');
 
           if (sameParent && sameChildren && deletedChildren.length > 0) {
             console.log(`📁 [FileWatcher] Folder renamed: ${deletedFolder} → ${newFolder}`);
-            this.onFolderRenamedCallback(deletedFolder, newFolder, newParent);
 
-            // consume folder from lists
             deletedFolders.splice(deletedFolders.indexOf(deletedFolder), 1);
             addedFolders.splice(addedFolders.indexOf(newFolder), 1);
+            for (const f of addedFiles.filter(f => f.startsWith(newFolder + '/'))) {
+              addedFiles.splice(addedFiles.indexOf(f), 1);
+            }
+            for (const f of deletedFiles.filter(f => f.startsWith(deletedFolder + '/'))) {
+              deletedFiles.splice(deletedFiles.indexOf(f), 1);
+            }
 
-            // consume all child files from lists
-            addedFiles
-              .filter(f => f.startsWith(newFolder + '/'))
-              .forEach(f => {
-                const idx = addedFiles.indexOf(f);
-                if (idx > -1) addedFiles.splice(idx, 1);
-              });
-            deletedFiles
-              .filter(f => f.startsWith(deletedFolder + '/'))
-              .forEach(f => {
-                const idx = deletedFiles.indexOf(f);
-                if (idx > -1) deletedFiles.splice(idx, 1);
-              });
-
+            try {
+              await this.onFolderRenamedCallback(deletedFolder, newFolder, newParent);
+            } catch (err) {
+              console.error('❌ [FileWatcher] folder rename callback failed:', err);
+            }
             break;
           }
         }
       }
     }
-    // Detect renamed files - second
+
+    // 2. NEW POSITION: create folders BEFORE file renames/moves,
+    //    so the destination folder of a move exists in the tree
+    await this.runSequentially(addedFolders, onFolderCreated);
+
+    // 3. File renames / moves
     if (this.onFileRenamedCallback) {
       for (const deletedPath of [...deletedFiles]) {
         const deletedContent = this.fileContents.get(deletedPath);
         if (!deletedContent) continue;
 
         for (const newPath of [...addedFiles]) {
-          const newContent = newFileContents.get(newPath);
-          if (newContent === deletedContent) {
-            console.log(`✏️ [FileWatcher] File renamed: ${deletedPath} → ${newPath}`);
-            const parentPath = newPath.includes('/')
-              ? newPath.substring(0, newPath.lastIndexOf('/'))
-              : '';
-            this.onFileRenamedCallback(deletedPath, newPath, parentPath);
+          if (newFileContents.get(newPath) === deletedContent) {
+            console.log(`✏️ [FileWatcher] File renamed/moved: ${deletedPath} → ${newPath}`);
 
-            // consume from lists
             deletedFiles.splice(deletedFiles.indexOf(deletedPath), 1);
             addedFiles.splice(addedFiles.indexOf(newPath), 1);
+
+            try {
+              await this.onFileRenamedCallback(deletedPath, newPath, this.parentOf(newPath));
+            } catch (err) {
+              console.error('❌ [FileWatcher] file rename callback failed:', err);
+            }
             break;
           }
         }
       }
     }
-    // Handle deleted files and folders
-     if (this.onFileDeletedCallback) {
-      for (const filePath of deletedFiles) {
-        console.log(`🗑️ [FileWatcher] File deleted: ${filePath}`);
-        const parentPath = filePath.includes('/')
-          ? filePath.substring(0, filePath.lastIndexOf('/'))
-          : '';
-        this.onFileDeletedCallback(filePath, parentPath);
-        this.fileContents.delete(filePath);
-      }
-    }
 
-    if (this.onFolderDeletedCallback) {
-      for (const folderPath of deletedFolders) {
-        console.log(`🗑️ [FileWatcher] Folder deleted: ${folderPath}`);
-        const parentPath = folderPath.includes('/')
-          ? folderPath.substring(0, folderPath.lastIndexOf('/'))
-          : '';
-        this.onFolderDeletedCallback(folderPath, parentPath);
-      }
-    }
+    // 4. Deletions
+    await this.runSequentially(deletedFiles, this.onFileDeletedCallback);
+    await this.runSequentially(deletedFolders, this.onFolderDeletedCallback);
 
+    // 5. File creations
+    await this.runSequentially(addedFiles, onFileCreated);
 
+    // 6. NEW: content modifications
+    await this.runSequentially(modifiedFiles, this.onFileModifiedCallback);
 
-
-
-
-
-
-    // Handle added files and folders
-    for (const filePath of addedFiles) {
-      console.log(`📄 [FileWatcher] New file detected: ${filePath}`);
-      const parentPath = filePath.includes('/')
-        ? filePath.substring(0, filePath.lastIndexOf('/'))
-        : '';
-      onFileCreated(filePath, parentPath);
-    }
-
-    for (const folderPath of addedFolders) {
-      console.log(`📁 [FileWatcher] New folder detected: ${folderPath}`);
-      const parentPath = folderPath.includes('/')
-        ? folderPath.substring(0, folderPath.lastIndexOf('/'))
-        : '';
-      onFolderCreated(folderPath, parentPath);
-    }
-
-    // update known state
     this.knownFiles = currentFiles;
     this.knownFolders = currentFolders;
     this.fileContents = newFileContents;
-      
-    } catch (error) {
-      // Ignore errors
-    }
+  } catch {
+    // ignore
+  } finally {
+    this.isChecking = false;
   }
+}
 
   private async scanCurrentState(
     instance: WebContainer,
@@ -272,7 +274,7 @@ private async checkForChanges(
         const fullPath = currentPath ? `${currentPath}/${entry.name}` : entry.name;
         
         // Skip excluded paths
-        if (excludePaths.some(exclude => fullPath.includes(exclude))) {
+        if (this.isExcluded(fullPath, excludePaths)) {
           continue;
         }
         

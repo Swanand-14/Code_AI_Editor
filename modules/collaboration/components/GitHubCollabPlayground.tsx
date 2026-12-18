@@ -1094,10 +1094,10 @@ useEffect(() => {
   }
 
 }, [webContainerInstance, isReady, broadcastFileCreate, broadcastFileDelete, broadcastContentChange]);
-
+const hasFiles = files.length > 0;
 useEffect(() => {
   if (!webContainerInstance || !isReady) return;
-  if (files.length === 0) return; // wait for workspace to initialize
+  if (!hasFiles) return; // wait for workspace to initialize
 
   console.log("🚀 [GitHub FileWatcher] Starting...");
 
@@ -1391,6 +1391,37 @@ useEffect(() => {
     }
   };
 
+    const handleFileModified = async (filePath: string) => {
+    if (manuallyCreatedFilesRef.current.has(filePath)) return;
+    const st = useGitWorkspace.getState();
+    const file = st.files.find(f => f.path === filePath);
+    if (!file) return;
+
+    try {
+      const disk = await webContainerInstance.fs.readFile(`/${filePath}`, 'utf-8');
+      const open = st.openFiles.find(f => f.path === filePath);
+      const current = open?.content ?? file.content ?? st.remoteState.get(filePath) ?? '';
+      if (current === disk) return;   // our own editor write or an already-synced change
+
+      st.updateFileInTree(filePath, { content: disk });
+
+      if (st.createdFiles.has(filePath)) {
+        st.markFileCreated(filePath, disk);
+      } else if (open) {
+        st.updateFileContent(filePath, disk);
+      } else if (st.remoteState.get(filePath) !== disk) {
+        st.markFileModified(filePath, disk);
+      } else {
+        st.unmarkFileModified(filePath);
+      }
+
+      broadcastContentChange(filePath, file.sha, disk);
+      toast.info(`✏️ ${filePath.split('/').pop()} updated from terminal`);
+    } catch (err) {
+      console.error(`❌ [GitHub FileWatcher] Failed to apply modified file:`, err);
+    }
+  };
+
   fileCreationWatcher.initialize(
     webContainerInstance,
     handleFileCreated,
@@ -1401,6 +1432,7 @@ useEffect(() => {
       onFolderDeleted: handleFolderDeleted,
       onFileRenamed: handleFileRenamed,
       onFolderRenamed: handleFolderRenamed,
+      onFileModified: handleFileModified,
     }
   );
 
@@ -1412,7 +1444,7 @@ useEffect(() => {
   webContainerInstance,
   isReady,
   isHost,
-  files.length,  // re-init when workspace loads
+  hasFiles,  
   addFileToTree,
   removeFileFromTree,
   markFileCreated,

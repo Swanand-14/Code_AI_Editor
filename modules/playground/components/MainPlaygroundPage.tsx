@@ -746,62 +746,86 @@ useEffect(() => {
   };
 
   // Handle file rename from terminal
-  const handleFileRenamed = async (oldPath: string, newPath: string, parentPath: string) => {
-    if (manuallyCreatedFilesRef.current.has(newPath)) return;
-    
-    console.log(`✏️ [FileWatcher] File renamed: ${oldPath} → ${newPath}`);
-    
-    try {
-      const currentTemplate = useFileExplorer.getState().templateData;
-      if (!currentTemplate) return;
+  const handleFileRenamed = async (oldPath: string, newPath: string, newParent: string) => {
+  if (manuallyCreatedFilesRef.current.has(newPath)) return;
 
-      const oldFileName = oldPath.split('/').pop() || '';
-      const [oldFilename, ...oldExtParts] = oldFileName.split('.');
-      const oldExtension = oldExtParts.join('.');
+  console.log(`✏️ [FileWatcher] File renamed/moved: ${oldPath} → ${newPath}`);
 
-      const newFileName = newPath.split('/').pop() || '';
-      const [newFilename, ...newExtParts] = newFileName.split('.');
-      const newExtension = newExtParts.join('.');
+  try {
+    const currentTemplate = useFileExplorer.getState().templateData;
+    if (!currentTemplate) return;
 
-      const findFileInTemplate = (items: any[]): any => {
-        for (const item of items) {
-          if ('folderName' in item) {
-            const found = findFileInTemplate(item.items);
-            if (found) return found;
-          } else {
-            const itemPath = item.path 
-              ? `${item.path}/${item.filename}.${item.fileExtension}`
-              : `${item.filename}.${item.fileExtension}`;
-            
-            if (itemPath === oldPath) {
-              return { file: item, parentPath: item.path || '' };
-            }
+    const oldParent = oldPath.includes('/')
+      ? oldPath.substring(0, oldPath.lastIndexOf('/'))
+      : '';
+
+    const oldFileName = oldPath.split('/').pop() || '';
+    const newFileName = newPath.split('/').pop() || '';
+
+    const [newFilename, ...newExtParts] = newFileName.split('.');
+    const newExtension = newExtParts.join('.');
+
+    // find the old file in the template by its full path
+    const findFileInTemplate = (items: any[]): any => {
+      for (const item of items) {
+        if ('folderName' in item) {
+          const found = findFileInTemplate(item.items);
+          if (found) return found;
+        } else {
+          const itemPath = item.path
+            ? `${item.path}/${item.filename}.${item.fileExtension}`
+            : `${item.filename}.${item.fileExtension}`;
+          if (itemPath === oldPath) {
+            return { file: item, parentPath: item.path || '' };
           }
         }
-        return null;
-      };
-
-      const result = findFileInTemplate(currentTemplate.items);
-      if (result) {
-        manuallyCreatedFilesRef.current.add(newPath);
-        setTimeout(() => manuallyCreatedFilesRef.current.delete(newPath), 3000);
-        
-        await handleRenameFile(
-          result.file,
-          newFilename,
-          newExtension,
-          result.parentPath,
-          null,
-          saveTemplateData
-        );
-        
-        toast.info(`✏️ Renamed ${oldFileName} → ${newFileName} via terminal`);
       }
-    } catch (error) {
-      console.error(`❌ [FileWatcher] Failed to rename file:`, error);
+      return null;
+    };
+
+    const result = findFileInTemplate(currentTemplate.items);
+    if (!result) {
+      console.warn(`⚠️ [FileWatcher] Could not find ${oldPath} in template`);
+      return;
     }
 
-  };
+    // ignore the create/delete events this operation will cause on the next poll
+    manuallyCreatedFilesRef.current.add(newPath);
+    setTimeout(() => manuallyCreatedFilesRef.current.delete(newPath), 3000);
+
+    if (oldParent !== newParent) {
+      // ── MOVE across folders: delete old entry, add new one ──
+      // the terminal already moved the file in the WebContainer, so pass null as instance
+      const content = await webContainerInstance.fs.readFile(`/${newPath}`, 'utf-8');
+
+      await handleDeleteFile(result.file, result.parentPath, null, saveTemplateData);
+      await handleAddFile(
+        { filename: newFilename, fileExtension: newExtension, content },
+        newParent,
+        async () => {},
+        null,
+        saveTemplateData
+      );
+
+      toast.info(`📦 Moved ${oldPath} → ${newPath}`);
+    } else {
+      // ── RENAME in the same folder ──
+      await handleRenameFile(
+        result.file,
+        newFilename,
+        newExtension,
+        result.parentPath,
+        null,
+        saveTemplateData
+      );
+
+      toast.info(`✏️ Renamed ${oldFileName} → ${newFileName} via terminal`);
+    }
+  } catch (error) {
+    console.error(`❌ [FileWatcher] Failed to rename/move file:`, error);
+  }
+};
+
 
   const handleFolderRenamed = async (oldPath:string,newPath:string,parentPath:string) => {
      if (manuallyCreatedFilesRef.current.has(newPath)) return;
@@ -881,6 +905,20 @@ useEffect(() => {
   }
   }
 
+  const handleFileModified = async (filePath: string) => {
+  if (manuallyCreatedFilesRef.current.has(filePath)) return;
+  if (filePath === 'package.json') return;   // already handled by the package-json-changed listener
+  try {
+    const disk = await webContainerInstance.fs.readFile(`/${filePath}`, 'utf-8');
+    const res = useFileExplorer.getState().applyExternalFileContent(filePath, disk);
+    if (!res) return;
+    await saveTemplateData(res.templateData);
+    toast.info(`✏️ ${filePath.split('/').pop()} updated from terminal`);
+  } catch (error) {
+    console.error('❌ [FileWatcher] Failed to apply modified file:', error);
+  }
+};
+
 
 
   fileCreationWatcher.initialize(
@@ -893,6 +931,8 @@ useEffect(() => {
       onFolderDeleted: handleFolderDeleted,
       onFileRenamed: handleFileRenamed,
       onFolderRenamed: handleFolderRenamed,
+      onFileModified: handleFileModified,
+      
     }
   );
 
@@ -902,7 +942,7 @@ useEffect(() => {
     fileCreationWatcher.stop();
   };
 },[webContainerInstance, 
-  templateData, 
+  !!templateData, 
   isReady, 
   id, 
   wrappedHandleAddFile, 

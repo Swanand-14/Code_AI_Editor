@@ -722,23 +722,19 @@ const remoteState = useGitWorkspace(state => state.remoteState)
   
 
   // File watcher - using store methods
+    // File watcher - using store methods
   useEffect(() => {
     if (!webContainerInstance || !isReady || !isWebContainerSupported) return
-    
+
     console.log("🚀 [GITHUB] Starting file watcher...")
-    
-const handleFileCreated = async (filePath: string, parentPath: string) => {
-      if (manuallyCreatedFilesRef.current.has(filePath)) {
-        console.log(`⏭️ Ignoring manually created: ${filePath}`)
-        return
-      }
-      if(useGitWorkspace.getState().isSwitchingBranch)return;
-      
-      console.log(`📄 [GITHUB] File created: ${filePath}`)
-      
+
+    const handleFileCreated = async (filePath: string, parentPath: string) => {
+      if (manuallyCreatedFilesRef.current.has(filePath)) return
+      if (useGitWorkspace.getState().isSwitchingBranch) return
+
       try {
         const content = await webContainerInstance.fs.readFile(`/${filePath}`, 'utf-8')
-        
+
         const newFile: GitHubFile = {
           name: filePath.split('/').pop() || '',
           path: filePath,
@@ -748,14 +744,14 @@ const handleFileCreated = async (filePath: string, parentPath: string) => {
           content,
           url: '',
         }
-        
+
         addFileToTree(newFile)
-        markFileCreated(filePath)
-        
+        markFileCreated(filePath, content)   // pass content so commit has it
+
         if (parentPath) {
           setExpandedDirs(prev => new Set([...prev, parentPath]))
         }
-        
+
         toast.success(`📄 Created ${newFile.name} (not committed)`, {
           description: 'Edit and commit when ready'
         })
@@ -765,18 +761,13 @@ const handleFileCreated = async (filePath: string, parentPath: string) => {
     }
 
     const handleFolderCreated = async (folderPath: string, parentPath: string) => {
-      if (manuallyCreatedFilesRef.current.has(folderPath)) {
-        console.log(`⏭️ Ignoring manually created: ${folderPath}`)
-        return
-      }
-      if(useGitWorkspace.getState().isSwitchingBranch)return;
-      
-      console.log(`📁 [GITHUB] Folder created: ${folderPath}`)
-      
+      if (manuallyCreatedFilesRef.current.has(folderPath)) return
+      if (useGitWorkspace.getState().isSwitchingBranch) return
+
       try {
         const gitkeepPath = `${folderPath}/.gitkeep`
-        
-        const newFile: GitHubFile = {
+
+        addFileToTree({
           name: '.gitkeep',
           path: gitkeepPath,
           sha: '',
@@ -784,12 +775,11 @@ const handleFileCreated = async (filePath: string, parentPath: string) => {
           type: 'file',
           content: '',
           url: '',
-        }
-        
-        addFileToTree(newFile)
-        
+        })
+        markFileCreated(gitkeepPath, '')   // was missing: folder was never staged
+
         setExpandedDirs(prev => new Set([...prev, parentPath, folderPath].filter(Boolean)))
-        
+
         toast.success(`📁 Created ${folderPath.split('/').pop()}/ (not committed)`, {
           description: 'Commit when ready'
         })
@@ -797,118 +787,138 @@ const handleFileCreated = async (filePath: string, parentPath: string) => {
         console.error(`❌ Failed to create folder:`, error)
       }
     }
-    
-    const handleFileDeleted = async (filePath: string, parentPath: string) => {
+
+    const handleFileDeleted = async (filePath: string) => {
       if (manuallyCreatedFilesRef.current.has(filePath)) return
-      if(useGitWorkspace.getState().isSwitchingBranch)return;
-      
-      console.log(`🗑️ [GITHUB] File deleted: ${filePath}`)
-      
+      const st = useGitWorkspace.getState()
+      if (st.isSwitchingBranch) return
+
       try {
+        const file = st.files.find(f => f.path === filePath)
+        if (!file) return
+
+        if (st.activeFilePath === filePath) closeFile(filePath)
         removeFileFromTree(filePath)
-        markFileDeleted(filePath)
-        
-        if (activeFile?.path === filePath) {
-          closeFile(filePath)
-        }
-        
-        toast.info(`🗑️ Deleted ${filePath.split('/').pop()} (not committed)`, {
-          description: 'Changes not committed to GitHub'
-        })
+
+        if (!file.sha) unmarkFileCreated(filePath)   // local-only: just untrack
+        else markFileDeleted(filePath)
+
+        toast.info(`🗑️ Deleted ${filePath.split('/').pop()} (not committed)`)
       } catch (error) {
         console.error(`❌ Failed to delete file:`, error)
       }
     }
-    
-    const handleFolderDeleted = async (folderPath: string, parentPath: string) => {
+
+    const handleFolderDeleted = async (folderPath: string) => {
       if (manuallyCreatedFilesRef.current.has(folderPath)) return
-      if(useGitWorkspace.getState().isSwitchingBranch)return;
-      
-      console.log(`🗑️ [GITHUB] Folder deleted: ${folderPath}`)
-      
+      const st = useGitWorkspace.getState()
+      if (st.isSwitchingBranch) return
+
       try {
-        files
-          .filter(f => f.path.startsWith(folderPath + '/') || f.path === folderPath)
-          .forEach(f => {
-            removeFileFromTree(f.path)
-            markFileDeleted(f.path)
-          })
-        
-        if (activeFile && activeFile.path.startsWith(folderPath + '/')) {
-          closeFile(activeFile.path)
+        const folderFiles = st.files.filter(
+          f => f.path.startsWith(folderPath + '/') || f.path === folderPath
+        )
+
+        if (st.activeFilePath?.startsWith(folderPath + '/')) {
+          closeFile(st.activeFilePath)
         }
-        
+
+        folderFiles.forEach(f => {
+          removeFileFromTree(f.path)
+          if (!f.sha) unmarkFileCreated(f.path)
+          else markFileDeleted(f.path)
+        })
+
         setExpandedDirs(prev => {
           const next = new Set(prev)
           next.delete(folderPath)
-          Array.from(next).forEach(path => {
-            if (path.startsWith(folderPath + '/')) next.delete(path)
+          Array.from(next).forEach(p => {
+            if (p.startsWith(folderPath + '/')) next.delete(p)
           })
           return next
         })
-        
-        toast.info(`🗑️ Deleted ${folderPath.split('/').pop()}/ (not committed)`, {
-          description: 'Changes not committed to GitHub'
-        })
+
+        toast.info(`🗑️ Deleted ${folderPath.split('/').pop()}/ (not committed)`)
       } catch (error) {
         console.error(`❌ Failed to delete folder:`, error)
       }
     }
-    
+
     const handleFileRenamed = async (oldPath: string, newPath: string, parentPath: string) => {
-       if (manuallyCreatedFilesRef.current.has(newPath)) return
-  if (useGitWorkspace.getState().isSwitchingBranch) return
+      if (manuallyCreatedFilesRef.current.has(newPath)) return
+      const st = useGitWorkspace.getState()
+      if (st.isSwitchingBranch) return
 
-  console.log(`✏️ [GITHUB] File renamed (treated as D+A): ${oldPath} → ${newPath}`)
+      try {
+        const oldFile = st.files.find(f => f.path === oldPath)
+        const content = await webContainerInstance.fs.readFile(`/${newPath}`, 'utf-8')
 
-  try {
-    // --- 1. Handle the OLD path (delete) ---
-    const oldFile = files.find(f => f.path === oldPath)
+        if (oldFile) {
+          if (st.activeFilePath === oldPath) closeFile(oldPath)
+          removeFileFromTree(oldPath)
+          if (!oldFile.sha) unmarkFileCreated(oldPath)
+          else markFileDeleted(oldPath)
+        }
 
-    if (oldFile) {
-      removeFileFromTree(oldPath)
+        addFileToTree({
+          name: newPath.split('/').pop() || '',
+          path: newPath,
+          sha: '',
+          size: content.length,
+          type: 'file',
+          content,
+        })
+        markFileCreated(newPath, content)
 
-      if (!oldFile.sha) {
-        // Local-only file: just untrack it, nothing to stage
-        unmarkFileCreated(oldPath)
-      } else {
-        // GitHub file: stage for deletion
-        markFileDeleted(oldPath)
+        manuallyCreatedFilesRef.current.add(newPath)
+        setTimeout(() => manuallyCreatedFilesRef.current.delete(newPath), 3000)
+
+        if (parentPath) {
+          setExpandedDirs(prev => new Set([...prev, parentPath]))
+        }
+
+        toast.info(`${oldPath} → ${newPath}`, {
+          description: 'Staged as D + A. Commit via Source Control.'
+        })
+      } catch (error) {
+        console.error(`❌ Failed to handle rename/move:`, error)
       }
+    }
 
-      if (activeFile?.path === oldPath) {
-        closeFile(oldPath)
+    // NEW: terminal edits (echo x > file, swaps, sed, etc.)
+    const handleFileModified = async (filePath: string) => {
+      if (manuallyCreatedFilesRef.current.has(filePath)) return
+      const st = useGitWorkspace.getState()
+      if (st.isSwitchingBranch) return
+
+      const file = st.files.find(f => f.path === filePath)
+      if (!file) return
+
+      try {
+        const disk = await webContainerInstance.fs.readFile(`/${filePath}`, 'utf-8')
+        const open = st.openFiles.find(f => f.path === filePath)
+        const current = open?.content ?? file.content ?? st.remoteState.get(filePath) ?? ''
+        if (current === disk) return   // our own editor write, ignore
+
+        // keep tree content fresh: handleFileSelect writes file.content back to the WC
+        st.updateFileInTree(filePath, { content: disk })
+
+        if (st.createdFiles.has(filePath)) {
+          st.markFileCreated(filePath, disk)
+        } else if (open) {
+          st.updateFileContent(filePath, disk)   // also unmarks if it equals remote
+        } else if (st.remoteState.get(filePath) !== disk) {
+          st.markFileModified(filePath, disk)
+        } else {
+          st.unmarkFileModified(filePath)
+        }
+
+        toast.info(`✏️ ${filePath.split('/').pop()} updated from terminal`)
+      } catch (error) {
+        console.error(`❌ Failed to apply modified file:`, error)
       }
     }
 
-    // --- 2. Handle the NEW path (add) ---
-    const content = await webContainerInstance.fs.readFile(`/${newPath}`, 'utf-8')
-
-    const newFile: GitHubFile = {
-      name: newPath.split('/').pop() || '',
-      path: newPath,
-      sha: '',           // brand new — not on GitHub yet
-      size: content.length,
-      type: 'file',
-      content,
-    }
-
-    addFileToTree(newFile)
-    markFileCreated(newPath)
-
-    if (parentPath) {
-      setExpandedDirs(prev => new Set([...prev, parentPath]))
-    }
-
-    toast.info(
-      `${oldPath.split('/').pop()} → ${newPath.split('/').pop()}`,
-      { description: 'Staged as D + A. Commit via Source Control.' }
-    )
-  } catch (error) {
-    console.error(`❌ Failed to handle rename:`, error)
-  }
-    }
-    
     fileCreationWatcher.initialize(
       webContainerInstance,
       handleFileCreated,
@@ -918,14 +928,25 @@ const handleFileCreated = async (filePath: string, parentPath: string) => {
         onFileDeleted: handleFileDeleted,
         onFolderDeleted: handleFolderDeleted,
         onFileRenamed: handleFileRenamed,
+        onFileModified: handleFileModified,
       }
     )
-    
+
     return () => {
       console.log("🧹 [GITHUB] Cleaning up file watcher")
       fileCreationWatcher.stop()
     }
-  }, [webContainerInstance, isReady, isWebContainerSupported, files, activeFile, addFileToTree, removeFileFromTree, markFileCreated, markFileDeleted, closeFile, openFileInWorkspace])
+  }, [
+    webContainerInstance,
+    isReady,
+    isWebContainerSupported,
+    addFileToTree,
+    removeFileFromTree,
+    markFileCreated,
+    markFileDeleted,
+    unmarkFileCreated,
+    closeFile,
+  ])
 
   return (
   <div className="flex h-screen overflow-hidden">
