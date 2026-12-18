@@ -1,3 +1,7 @@
+
+
+
+
 # CodeForge — Browser-Based Collaborative IDE
 
 > A full-stack, browser-based IDE that executes Node.js projects entirely client-side via WebContainers, with real-time multi-user collaboration, live cursor synchronization, and direct GitHub repository integration — built on Next.js 15, Socket.IO, and React 19.
@@ -5,9 +9,9 @@
 ---
 
 ## Demo
-
+https://github.com/user-attachments/assets/4f1b744d-bb89-4ae5-8f20-aa3fb3ca6983
 ### 📹 Demo Video
-> *Coming soon — video demonstrating:*
+> video demonstrating:
 > - Host creating a collaboration session
 > - Guest joining and workspace snapshot initialization
 > - Real-time cursor synchronization across users
@@ -16,10 +20,7 @@
 > - File deletion across all participants
 > - WebContainer filesystem synchronization
 
-### 🎞️ Demo GIF
-> *Coming soon*
 
----
 
 ## Screenshots
 
