@@ -353,6 +353,77 @@ Remote cursors rendered as Monaco content widgets persist indefinitely if a user
 
 ---
 
+## Performance Benchmarks
+
+> Every number below was measured with the scripts in [`scripts/bench/`](scripts/bench). Full methodology, per-run tables and limitations are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+
+**What is measured:** server-side Socket.IO relay latency for real CodeForge collaboration events. Simulated clients join a real session the same way the app does (`collab:join`). The timer starts when one client emits an event and stops when another client receives the relayed event.
+
+**Conditions:** localhost, Apple M2, Node 22.16, WebSocket transport, 200 samples per row (+20 warmup discarded), one event in flight at a time. Unless noted, each row was run 3 times; the ranges below are the lowest and highest values seen across those runs.
+
+### `editor:change` by payload size
+
+CodeForge sends the full file content on every edit, so payload size is the main variable. Events were sent back to back, with 2 clients.
+
+| File content in the event | p50 | p95 |
+|---|---|---|
+| 1 KB | 0.21–0.26 ms | 0.36–0.44 ms |
+| ~2 KB (separate benchmark) | 0.22–0.29 ms | 0.36–0.75 ms |
+| 10 KB | 0.50–0.54 ms | 0.57–0.88 ms |
+| 100 KB | 2.02–2.23 ms | 3.85–4.44 ms |
+| 500 KB | 9.37–9.70 ms | 10.56–12.22 ms |
+
+### `editor:change` fan-out (1 writer, N receivers, ~2 KB)
+
+Time until the *slowest* receiver has the edit.
+
+| Receivers | p50 | p95 |
+|---|---|---|
+| 1 | 0.18–0.22 ms | 0.34–0.88 ms |
+| 3 | 0.23–0.28 ms | 0.37–0.55 ms |
+| 7 | 0.30–0.32 ms | 0.47–0.88 ms |
+
+### `cursor:move` → `collab:remote-cursor` (~180 bytes)
+
+| Pacing | p50 | p95 |
+|---|---|---|
+| Back to back | 0.21–0.28 ms | 0.33–0.60 ms |
+| 100 ms between events (the editor's cursor debounce) | 1.69–1.82 ms | 1.95–2.28 ms |
+
+### What the measurements show
+
+- For payloads up to 10 KB, the median relay time was under 1 ms when events were sent back to back on localhost.
+- Latency grows with payload size, which is expected when every edit carries the whole file. In the ranges tested, payload size had a larger effect than the number of receivers: 7 receivers at ~2 KB had a median of 0.30–0.32 ms, while a single 500 KB edit took about 9.4–9.7 ms.
+- Cursor events were noticeably slower when spaced out like real usage. With a 100 ms gap the median was 1.69–1.82 ms versus 0.21–0.28 ms back to back. A single-run sweep showed the increase already at a 10 ms gap (p50 1.14 ms). The cause has not been investigated.
+- All measured relay times are small compared with the 100 ms cursor debounce in the editor.
+
+### What these benchmarks do not show
+
+- **Localhost only.** There is no real network latency in these numbers.
+- **Relay only.** They exclude Monaco applying a remote edit, React state updates, and database saves, which are part of what users actually experience.
+- **Single process.** All simulated clients run in one Node process, so fan-out numbers are an upper bound on the server's cost.
+- **Back-to-back results are best-case.** Cursor events were slower when paced; the same effect on `editor:change` has not been measured.
+- **Limited scale.** At most 1 host + 7 receivers, one writer at a time. This is not a capacity limit of the application.
+- **Small samples.** 200 samples per row means the p99 and max values are noisy, so they are reported only in `docs/BENCHMARKS.md`.
+
+These results are the baseline for the full-content sync design. Delta-based sync (listed under Future Improvements) would be compared against them.
+
+### Run it yourself
+
+The dev server must be running with a collab session open (host tab closed). The app's auth middleware protects `/api/socket`, so the scripts need your session cookie, passed through an environment variable. Never commit it.
+
+```bash
+read -rs BENCH_COOKIE && export BENCH_COOKIE   # paste: <cookie-name>=<value>
+BENCH_SESSION_ID=<sessionId> BENCH_HOST_ID=<hostId> npx tsx scripts/bench/edit-propagation.ts
+```
+
+| Script | Measures |
+|---|---|
+| `edit-propagation.ts` | `editor:change` latency, 2 clients |
+| `edit-propagation-payload.ts` | `editor:change` latency vs payload size |
+| `edit-fanout.ts` | `editor:change` with 1, 3 and 7 receivers |
+| `cursor-propagation.ts` | `cursor:move` latency, back to back and paced |
+
 ## Development & Quality
 
 ### Dockerized Environment
