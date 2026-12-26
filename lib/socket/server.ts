@@ -5,7 +5,8 @@ import { prisma } from '../db';
 export interface CollabSocket extends Socket{
     userId?:string;
     sessionId?:string,
-    userName?:string
+    userName?:string,
+    isHost?:boolean;
 }
 
 export interface EditorChangePayload {
@@ -344,6 +345,28 @@ function getActivityLogs(sessionId: string): ActivityLogEntry[] {
 }
 
 let io:SocketIOServer|null = null;
+type GetToken = (params: {
+  req: { headers: Headers };
+  secret: string;
+  secureCookie: boolean;
+  cookieName: string;
+  salt: string;
+}) => Promise<{ sub?: string; name?: string | null } | null>;
+
+const SESSION_COOKIE = "__Secure-next-auth.session-token";
+const nativeImport = new Function("specifier", "return import(specifier)") as (
+  specifier: string
+) => Promise<{ getToken: GetToken }>;
+
+// Sockets in a session room that belong to the DB host (isHost is only set after a successful join).
+function hostSocketIds(sessionId: string, exceptSocketId?: string): string[] {
+  const room = io?.sockets.adapter.rooms.get(sessionId);
+  if (!room) return [];
+  return Array.from(room).filter((id) => {
+    if (id === exceptSocketId) return false;
+    return (io!.sockets.sockets.get(id) as CollabSocket | undefined)?.isHost === true;
+  });
+}
 
 export function initSocketServer(httpServer:HttpServer):SocketIOServer{
     if(io){
@@ -360,31 +383,68 @@ export function initSocketServer(httpServer:HttpServer):SocketIOServer{
         path:"/api/socket",
         addTrailingSlash:false
     })
+
+    io.use(async (rawSocket, next) => {
+      const socket = rawSocket as CollabSocket;
+      console.log("🔐 Socket authentication middleware triggered");
+      try {
+        const cookie = socket.request.headers.cookie;
+        const secret = process.env.AUTH_SECRET;
+        if (!secret) {
+          console.error("AUTH_SECRET is not set - rejecting all socket connections");
+          return next(new Error("unauthorized"));
+        }
+        if (!cookie) return next(new Error("unauthorized"));
+
+        const { getToken } = await nativeImport("next-auth/jwt");
+        const token = await getToken({
+          req: { headers: new Headers({ cookie }) },
+          secret,
+          secureCookie: true,
+          cookieName: SESSION_COOKIE,
+          salt: SESSION_COOKIE, // Auth.js uses the cookie name as the JWT salt
+        });
+
+        const name = typeof token?.name === "string" ? token.name.trim() : "";
+        if (!token?.sub || !name) return next(new Error("unauthorized"));
+
+        // Identity comes only from the verified token, never from the client.
+        socket.userId = token.sub;
+        socket.userName = name;
+        next();
+      } catch (err) {
+        console.error("Socket auth failed:", err);
+        next(new Error("unauthorized"));
+      }
+    });
+
+
     
     io.on("connection",async(socket:CollabSocket)=>{
         console.log("Client connected:",socket.id);
+        let joining = false;
 
         
         // COLLAB: Join Session
         
-        socket.on("collab:join",async(data:{sessionId:string;userId?:string;userName?:string})=>{
-            const {sessionId,userId,userName} = data;
-            console.log("\n📥 JOIN REQUEST:", {
-              sessionId,
-              userId,
-              userName,
-              socketId: socket.id
-            });
+            socket.on("collab:join", async (data: { sessionId?: string }) => {
+            // userId/userName were set by io.use() from the verified cookie.
+            // Anything else the client sends (except sessionId) is ignored.
+            const sessionId = typeof data?.sessionId === "string" ? data.sessionId : "";
+            const userId = socket.userId;
+            const userName = socket.userName;
+
+            if (!sessionId || !userId || !userName || socket.sessionId || joining) {
+              socket.emit("collab:error", { message: "Invalid join request" });
+              return;
+            }
+            joining = true;
+
+            console.log("\n📥 JOIN REQUEST:", { sessionId, userId, userName, socketId: socket.id });
             try {
                 const session = await prisma.collabSession.findUnique({
                   where: { sessionId },
-                  select: {
-                    id: true,
-                    sessionId: true,
-                    isActive: true,
-                    expiresAt: true,
-                    hostId: true, 
-                  }
+                  select: { id: true, sessionId: true, isActive: true, expiresAt: true, hostId: true },
                 });
 
                 if (!session || !session.isActive || new Date() > session.expiresAt) {
@@ -394,61 +454,45 @@ export function initSocketServer(httpServer:HttpServer):SocketIOServer{
 
                 if (!isValidParticipant(userId, userName)) {
                   console.error("❌ REJECTED: Invalid participant data");
-                  socket.emit("collab:error", { 
-                    message: "Authentication required. Please wait for auth to complete." 
+                  socket.emit("collab:error", {
+                    message: "Authentication required. Please wait for auth to complete.",
                   });
                   return;
                 }
 
-                // Store user info on socket
-                socket.userId = userId || `guest-${socket.id}`;
-                socket.sessionId = sessionId;
-                socket.userName = userName || "Anonymous";
+                const isHost = !!session.hostId && session.hostId === userId;
+                const role = isHost ? "Host" : "Guest";
+                console.log(`🎭 Role determined: ${role} (hostId: ${session.hostId}, userId: ${userId})`);
 
-                // Join the session room
-                
-
-                // Update participant's last seen
-                if (userId) {
-                  await prisma.collabParticipant.updateMany({
-                    where: { sessionId: session.id, userId },
-                    data: { lastSeenAt: new Date() },
+                // A guest needs a host socket already in the room (host sockets are flagged at join).
+                if (!isHost && hostSocketIds(sessionId).length === 0) {
+                  console.log(`❌ Guest ${userName} blocked - host not present in session ${sessionId}`);
+                  socket.emit("collab:error", {
+                    message: "HOST_NOT_PRESENT",
+                    details: "The host has not joined yet. Please wait for the host to start the session.",
                   });
+                  return;
                 }
 
-                // Get all participants in the session
+                // DB reads that can throw happen BEFORE the socket is given a session.
+                await prisma.collabParticipant.updateMany({
+                  where: { sessionId: session.id, userId },
+                  data: { lastSeenAt: new Date() },
+                });
                 const participants = await prisma.collabParticipant.findMany({
                   where: { sessionId: session.id },
                   include: { user: { select: { id: true, name: true, image: true } } },
                 });
+                const userWithImage = await prisma.user.findUnique({
+                  where: { id: userId },
+                  select: { image: true },
+                });
 
-                
+                // Commit: only now does this socket belong to the session.
+                socket.sessionId = sessionId;
+                socket.isHost = isHost;
+                socket.join(sessionId);
 
-                const isHost = session.hostId === userId;
-                const role = isHost ? "Host" : "Guest";
-                if (!isHost) {
-  // Guest trying to join — check if host is present in the room
-  const room = io!.sockets.adapter.rooms.get(sessionId);
-  const socketsInRoom = room ? Array.from(room) : [];
-  
-  // Check if any socket in the room belongs to the host
-  const hostPresent = socketsInRoom.some(socketId => {
-    const s = io!.sockets.sockets.get(socketId) as CollabSocket;
-    return s?.userId === session.hostId;
-  });
-
-  if (!hostPresent) {
-    console.log(`❌ Guest ${userName} blocked — host not present in session ${sessionId}`);
-    socket.emit("collab:error", { 
-      message: "HOST_NOT_PRESENT",
-      details: "The host has not joined yet. Please wait for the host to start the session."
-    });
-    return;
-  }
-}
-//Bug is fixed ,firstly host presence is checked then user is allowed to join the session and socket.join is called after that. This ensures that the host is present in the room before any guest can join, preventing the issue of guests being able to join before the host and then being blocked when the host finally joins.
-socket.join(sessionId);
-// Notify user they joined successfully
                 socket.emit("collab:joined", {
                   sessionId,
                   participants: participants.map((p) => ({
@@ -460,16 +504,10 @@ socket.join(sessionId);
                   })),
                 });
 
-                console.log(`🎭 Role determined: ${role} (hostId: ${session.hostId}, userId: ${userId})`);
-                const userWithImage = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { image: true }
-    });
-
                 const participantInfo: ParticipantInfo = {
-                  userId: socket.userId,
-                  userName: socket.userName,
-                  role: role, 
+                  userId,
+                  userName,
+                  role,
                   socketIds: new Set([socket.id]),
                   joinedAt: Date.now(),
                   lastActivity: Date.now(),
@@ -478,52 +516,30 @@ socket.join(sessionId);
                 };
 
                 const isNewJoin = addParticipant(sessionId, participantInfo);
-                
-                // Log join activity
-               let activityEntry = null;
-    if (isNewJoin) {
-      activityEntry = logActivity(
-        sessionId,
-        participantInfo.userId,
-        participantInfo.userName,
-        "joined",
-        `Joined as ${role}`
-      );
-    } else {
-      console.log(`⏭️ Skipping join activity (user already in session)`);
-    }
 
+                let activityEntry = null;
+                if (isNewJoin) {
+                  activityEntry = logActivity(sessionId, userId, userName, "joined", `Joined as ${role}`);
+                } else {
+                  console.log(`⏭️ Skipping join activity (user already in session)`);
+                }
 
-                // Notify others in the room
                 const allParticipants = await enrichParticipantsWithImages(sessionId);
                 console.log(`📢 Broadcasting ${allParticipants.length} participants to session`);
-                
-                io!.to(sessionId).emit("collab:participants-updated", {
-                  participants: allParticipants,
-                });
-                
-                // Send activity logs to the new user
-                socket.emit("collab:activity-logs", {
-                  logs: getActivityLogs(sessionId),
-                });
+                io!.to(sessionId).emit("collab:participants-updated", { participants: allParticipants });
+
+                socket.emit("collab:activity-logs", { logs: getActivityLogs(sessionId) });
                 if (activityEntry) {
-      socket.to(sessionId).emit("collab:activity-new", activityEntry);
-    }
+                  socket.to(sessionId).emit("collab:activity-new", activityEntry);
+                }
+                socket.to(sessionId).emit("collab:user-joined", { userId, userName, timestamp: Date.now() });
 
-                // Broadcast activity to others (not yourself)
-                
-                // Notify others using old system
-                socket.to(sessionId).emit("collab:user-joined", {
-                  userId: socket.userId,
-                  userName: socket.userName,
-                  timestamp: Date.now(),
-                });
-
-                console.log(`✅ User ${socket.userName} joined session ${sessionId} as ${role}\n`);
-
+                console.log(`✅ User ${userName} joined session ${sessionId} as ${role}\n`);
             } catch (error) {
                 console.error("Error joining collab session:", error);
                 socket.emit("collab:error", { message: "Failed to join session" });
+            } finally {
+                joining = false;
             }
         });
 
@@ -533,6 +549,7 @@ socket.join(sessionId);
 // });
 
 socket.on("collab:request-participants", async (data: { sessionId: string }) => {
+  if (!socket.sessionId) return;
   const participants = await enrichParticipantsWithImages(data.sessionId);
   socket.emit("collab:participants-updated", { participants });
 });
@@ -546,6 +563,7 @@ socket.on("collab:request-participants", async (data: { sessionId: string }) => 
       
 
 socket.on("collab:request-activity", (data: { sessionId: string }) => {
+  if (!socket.sessionId) return;
   const logs = getActivityLogs(data.sessionId);
   socket.emit("collab:activity-logs", { logs });
 
@@ -717,15 +735,12 @@ socket.on("collab:request-activity", (data: { sessionId: string }) => {
         });
 
        
-        socket.on("webcontainer:server-ready", (data: {
-          sessionId: string;
-          serverUrl: string;
-          isRunning: boolean;
-        }) => {
+        socket.on("webcontainer:server-ready", (data: { serverUrl: string; isRunning: boolean }) => {
+          const sessionId = socket.sessionId;
+          if (!sessionId || !socket.isHost) return;
           console.log(`📡 [SERVER] Host ${socket.id} server ready: ${data.serverUrl}`);
-          
-          // Store/update state
-          let state = sessionStates.get(data.sessionId);
+
+          let state = sessionStates.get(sessionId);
           if (!state) {
             state = {
               hostSocketId: socket.id,
@@ -735,52 +750,38 @@ socket.on("collab:request-activity", (data: { sessionId: string }) => {
               terminalHistory: [],
               lastUpdate: Date.now(),
             };
-            sessionStates.set(data.sessionId, state);
+            sessionStates.set(sessionId, state);
           }
-          
           state.hostSocketId = socket.id;
           state.hostUserId = socket.userId || null;
           state.serverUrl = data.serverUrl;
           state.isRunning = data.isRunning;
           state.lastUpdate = Date.now();
-          
-          // Broadcast to all guests in session
-          socket.to(data.sessionId).emit("webcontainer:server-ready", {
-            sessionId: data.sessionId,
+
+          socket.to(sessionId).emit("webcontainer:server-ready", {
+            sessionId,
             serverUrl: data.serverUrl,
             isRunning: data.isRunning,
           });
-          
-          console.log(`✅ Broadcasted server URL to session ${data.sessionId}`);
         });
 
         
-        socket.on("webcontainer:state", (data: {
-          sessionId: string;
-          isLoading: boolean;
-          isServerRunning: boolean;
-          error: string | null;
-        }) => {
-          console.log(`📡 [SERVER] Host ${socket.id} state update for ${data.sessionId}`);
-          
-          const state = sessionStates.get(data.sessionId);
+         socket.on("webcontainer:state", (data: { isLoading: boolean; isServerRunning: boolean; error: string | null }) => {
+          const sessionId = socket.sessionId;
+          if (!sessionId || !socket.isHost) return;
+          const state = sessionStates.get(sessionId);
           if (state) {
             state.isRunning = data.isServerRunning;
             state.lastUpdate = Date.now();
           }
-          
-          // Broadcast to guests
-          socket.to(data.sessionId).emit("webcontainer:state", data);
+          socket.to(sessionId).emit("webcontainer:state", { ...data, sessionId });
         });
 
   
-        socket.on("webcontainer:terminal", (data: {
-          sessionId: string;
-          data: string;
-          timestamp: number;
-        }) => {
-          // Store in history (limit to last 1000 entries)
-          const state = sessionStates.get(data.sessionId);
+       socket.on("webcontainer:terminal", (data: { data: string; timestamp: number }) => {
+          const sessionId = socket.sessionId;
+          if (!sessionId || !socket.isHost) return;
+          const state = sessionStates.get(sessionId);
           if (state) {
             state.terminalHistory.push(data.data);
             if (state.terminalHistory.length > 1000) {
@@ -788,137 +789,100 @@ socket.on("collab:request-activity", (data: { sessionId: string }) => {
             }
             state.lastUpdate = Date.now();
           }
-          
-          // Broadcast to guests (real-time)
-          socket.to(data.sessionId).emit("webcontainer:terminal", data);
+          socket.to(sessionId).emit("webcontainer:terminal", { ...data, sessionId });
         });
 
       
-        socket.on("webcontainer:request-sync", (data: {
-          sessionId: string;
-        }) => {
-          console.log(`📡 [SERVER] Guest ${socket.id} requesting sync for ${data.sessionId}`);
-          
-          const state = sessionStates.get(data.sessionId);
-          
+        socket.on("webcontainer:request-sync", () => {
+          const sessionId = socket.sessionId;
+          if (!sessionId) return;
+          const state = sessionStates.get(sessionId);
           if (state && state.hostSocketId && state.serverUrl) {
-            // Send current state to requesting guest
             socket.emit("webcontainer:initial-sync", {
-              sessionId: data.sessionId,
+              sessionId,
               serverUrl: state.serverUrl,
               isServerRunning: state.isRunning,
               terminalHistory: state.terminalHistory,
             });
-            
-            console.log(`✅ [SERVER] Sent initial sync to ${socket.id}`);
           } else {
-            // No host yet or host hasn't booted container
             socket.emit("webcontainer:initial-sync", {
-              sessionId: data.sessionId,
+              sessionId,
               serverUrl: null,
               isServerRunning: false,
               terminalHistory: ["⏳ Waiting for host to start WebContainer...\r\n"],
             });
-            
-            console.log(`⚠️ [SERVER] No host state available for ${data.sessionId}`);
           }
         });
-
        
-        socket.on("webcontainer:file-sync", (data: {
-          sessionId: string;
-          path: string;
-          content: string;
-          userId: string;
-        }) => {
-          console.log(`📡 [SERVER] Guest ${socket.id} file sync: ${data.path}`);
-          
-          const state = sessionStates.get(data.sessionId);
-          
+        socket.on("webcontainer:file-sync", (data: { path: string; content: string }) => {
+          const sessionId = socket.sessionId;
+          if (!sessionId) return;
+          const state = sessionStates.get(sessionId);
           if (state && state.hostSocketId) {
-            // Forward to host
-            io!.to(state.hostSocketId).emit("webcontainer:file-sync", data);
-            console.log(`✅ Forwarded file sync to host ${state.hostSocketId}`);
-          } else {
-            // No host available
-            socket.emit("webcontainer:sync-error", {
-              sessionId: data.sessionId,
-              path: data.path,
-              error: "Host is not available",
+            // sessionId and userId are stamped by the server, not trusted from the client
+            io!.to(state.hostSocketId).emit("webcontainer:file-sync", {
+              ...data,
+              sessionId,
+              userId: socket.userId,
             });
-            console.warn(`⚠️ No host available for session ${data.sessionId}`);
+          } else {
+            socket.emit("webcontainer:sync-error", { sessionId, path: data.path, error: "Host is not available" });
           }
         });
 
         
-        socket.on("webcontainer:sync-error", (data: {
-          sessionId: string;
-          path: string;
-          error: string;
-        }) => {
-          // Broadcast error to all guests
-          socket.to(data.sessionId).emit("webcontainer:sync-error", data);
+         socket.on("webcontainer:sync-error", (data: { path: string; error: string }) => {
+          const sessionId = socket.sessionId;
+          if (!sessionId || !socket.isHost) return;
+          socket.to(sessionId).emit("webcontainer:sync-error", { ...data, sessionId });
         });
 
        
-        socket.on("webcontainer:command", (data: {
-          sessionId: string;
-          userId: string;
-          userName: string;
-          command: "start" | "stop" | "restart";
-          timestamp: number;
-        }) => {
-          console.log(`📡 [SERVER] Command ${data.command} from ${data.userName}`);
-          
-          // Broadcast to host for execution
-          const state = sessionStates.get(data.sessionId);
+        socket.on("webcontainer:command", (data: { command: "start" | "stop" | "restart"; timestamp: number }) => {
+          const sessionId = socket.sessionId;
+          if (!sessionId) return;
+          const state = sessionStates.get(sessionId);
           if (state && state.hostSocketId) {
-            io!.to(state.hostSocketId).emit("webcontainer:command", data);
+            io!.to(state.hostSocketId).emit("webcontainer:command", {
+              ...data,
+              sessionId,
+              userId: socket.userId,
+              userName: socket.userName,
+            });
           }
         });
 
-        socket.on("workspace:request-snapshot", (data: { sessionId: string }) => {
-  console.log(`📸 [SERVER] Guest ${socket.id} requesting workspace snapshot for ${data.sessionId}`);
-  const room = io!.sockets.adapter.rooms.get(data.sessionId);
-  const otherSockets = room ? room.size - 1 : 0; // minus the requester
+         socket.on("workspace:request-snapshot", () => {
+          const sessionId = socket.sessionId;
+          if (!sessionId) return;
+          const hosts = hostSocketIds(sessionId, socket.id);
+          if (hosts.length === 0) {
+            socket.emit("workspace:snapshot-unavailable", { sessionId });
+            return;
+          }
+          hosts.forEach((id) =>
+            io!.to(id).emit("workspace:snapshot-requested", { sessionId, requesterSocketId: socket.id })
+          );
+        });
 
-  if (otherSockets === 0) {
-    // No host in room — tell guest to fall back immediately
-    console.log(`⚠️ [SERVER] No host in session ${data.sessionId} — emitting snapshot-unavailable`);
-    socket.emit("workspace:snapshot-unavailable", { sessionId: data.sessionId });
-    return;
-  }
- 
-  socket.to(data.sessionId).emit("workspace:snapshot-requested", {
-    sessionId: data.sessionId,
-    requesterSocketId: socket.id,
-  });
-  console.log(`✅ [SERVER] Snapshot request forwarded to host for session ${data.sessionId}`);
- 
- 
-});
 socket.on("workspace:snapshot", (data: {
-  sessionId: string;
-  requesterSocketId: string;
-  snapshot: {
-    files: any[];
-    modifiedFiles: string[];
-    createdFiles: string[];
-    deletedFiles: string[];
-    repoFullName: string;
-    branch: string;
-  };
-}) => {
-  console.log(`📸 [SERVER] Host sending snapshot to guest ${data.requesterSocketId}`);
- 
-  // Send directly to the requesting guest socket only
-  io!.to(data.requesterSocketId).emit("workspace:snapshot", {
-    sessionId: data.sessionId,
-    snapshot: data.snapshot,
-  });
- 
-  console.log(`✅ [SERVER] Snapshot delivered to ${data.requesterSocketId}`);
-});
+          requesterSocketId: string;
+          snapshot: {
+            files: any[];
+            modifiedFiles: string[];
+            createdFiles: string[];
+            deletedFiles: string[];
+            repoFullName: string;
+            branch: string;
+          };
+        }) => {
+          const sessionId = socket.sessionId;
+          if (!sessionId || !socket.isHost) return; // only the DB host may send snapshots
+          if (typeof data?.requesterSocketId !== "string") return;
+          const target = io!.sockets.sockets.get(data.requesterSocketId) as CollabSocket | undefined;
+          if (!target || target.sessionId !== sessionId) return; // same room only
+          target.emit("workspace:snapshot", { sessionId, snapshot: data.snapshot });
+        });
 
       
         socket.on("disconnect", async () => {
