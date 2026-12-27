@@ -550,7 +550,7 @@ export function initSocketServer(httpServer:HttpServer):SocketIOServer{
 
 socket.on("collab:request-participants", async (data: { sessionId: string }) => {
   if (!socket.sessionId) return;
-  const participants = await enrichParticipantsWithImages(data.sessionId);
+  const participants = await enrichParticipantsWithImages(socket.sessionId);
   socket.emit("collab:participants-updated", { participants });
 });
 
@@ -564,7 +564,7 @@ socket.on("collab:request-participants", async (data: { sessionId: string }) => 
 
 socket.on("collab:request-activity", (data: { sessionId: string }) => {
   if (!socket.sessionId) return;
-  const logs = getActivityLogs(data.sessionId);
+  const logs = getActivityLogs(socket.sessionId);
   socket.emit("collab:activity-logs", { logs });
 
 });
